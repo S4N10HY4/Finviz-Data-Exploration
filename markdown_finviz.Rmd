@@ -1,0 +1,938 @@
+---
+title: "Finviz Stock Market Explorer"
+author: "Sanidhya Chouhan, Dhairya Jain, Japneet Singh, Parth Gupta"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: flatly
+    highlight: tango
+---
+
+```{r setup, include=FALSE}
+# The Shiny code below only works inside a running app, so it is shown but not run.
+# The plot chunks turn evaluation back on with eval = TRUE.
+knitr::opts_chunk$set(echo = TRUE, eval = FALSE, message = FALSE, warning = FALSE)
+```
+
+```{r load-data-for-plots, eval=TRUE, include=FALSE}
+# This hidden chunk loads the scraped data so the report can draw its plots.
+# Keep finviz_data.csv in the same folder as this .Rmd file.
+library(dplyr)
+library(ggplot2)
+library(scales)
+
+finviz_data <- read.csv("finviz_data.csv")
+
+website_data <- finviz_data %>%
+  filter(!is.na(Market.Cap), !is.na(P.E))
+
+# Make sure the % change column is called Change.in. (as in the app)
+names(website_data)[startsWith(names(website_data), "Change")] <- "Change.in."
+
+short_scale_fmt <- label_number(accuracy = 0.01, scale_cut = cut_short_scale())
+```
+
+# Web scraping
+
+## Data Collection
+
+We got our data from the **Finviz Stock Screener** ([finviz.com](https://finviz.com/screener/stocks)), a website that lists stocks traded on US exchanges. We used two R packages for this: `rvest` and `httr`.
+
+Finviz only showed 20 companies per page but the url only differed by the `r` value which differed by 20. So we ran a loop from 1 to 11641 with a difference of 20. This came out to be 583 pages.
+
+## Data Extraction
+
+For each page, we downloaded it with `httr::GET()` and read it with `rvest::read_html()`. We implemented a lag of 0.5 seconds so that finviz does not flag us for overloading its server.
+
+The data for each company is present in its row and the following things have been displayed:
+
+- **Ticker:** the stock's short symbol (for example, AAPL)
+- **Company:** the company's name
+- **Sector** and **Industry:** what kind of business it is
+- **Country:** where the company is based
+- **Market Cap:** the total value of all the company's shares
+- **P/E:** the share price divided by the earnings per share
+- **Price:** the price of one share
+- **Change:** how much the price moved on the day, in %
+- **Volume:** how many shares were traded on the day
+
+## Data Cleaning
+
+Many of the numeric values in our data came as char data type so we had to change it to numeric which we did as follows:
+
+1. **Market cap** used letters for big numbers, like `"19.03B"` or `"5.39T"`. We swapped T, B, M and K for `e12`, `e9`, `e6` and `e3`, so `"5.39T"` became `5.39e12`, and then turned it into a number.
+2. **Change** had a `%` sign, which we removed.
+3. **Volume** had commas like `"1,234,567"` which we removed.
+4. **Missing values** were shown on finviz as `"-"`. We changed these to `NA`. So that they would also be converted to numeric data type
+
+## Dataset Construction and Filtering
+
+We put all the cleaned columns together into one table of about 11,500 companies and saved it as a CSV file. This number changes a little from day to day as Finviz updates its list.
+
+For the analysis, we kept only the companies that have both a market cap and a P/E. That left us with **3,242 companies in 11 sectors**.
+
+# Data
+
+## User Interface
+
+For the UI we built the shiny app using `navbarPage()` which gave us a menu along with a separate tab for each financial analysis that we had done. We used the `flatly` theme from `shinythemes` for the look. The CSV file is imported one time and every tab uses data from that file `website_data`.
+
+```{r data-load}
+library(shiny)
+library(dplyr)
+library(ggplot2)
+library(scales)
+library(shinythemes)
+
+data <- read.csv("finviz_data.csv")
+
+website_data <- data %>%
+  filter(!is.na(Market.Cap), !is.na(P.E))
+
+ui <- navbarPage(
+  "Finviz Stock Market Explorer",
+  theme = shinytheme("flatly"),
+  tabPanel("Data", ...),
+  tabPanel("Market Cap vs Volume", ...),
+  ...
+)
+```
+
+In the **Data** tab you can look through the entire CSV file and filter it according to Sector, Country and search any Company through its name or ticker. Then you can download the new CSV which you obtained.
+
+```{r data-ui}
+tabPanel("Data",
+  fluidRow(
+    column(3, selectInput("data_sector", "Sector",
+              choices = c("All", sort(unique(as.character(na.omit(website_data$Sector))))),
+              selected = "All")),
+    column(3, selectInput("data_country", "Country",
+              choices = c("All", sort(unique(as.character(na.omit(website_data$Country))))),
+              selected = "All")),
+    column(3, textInput("data_search", "Search Company / Ticker", "")),
+    column(3, br(), downloadButton("download_data", "Download CSV"))
+  ),
+  textOutput("data_info"),
+  textOutput("filtered_info"),
+  br(),
+  dataTableOutput("data_table")
+)
+```
+
+## Server
+
+Filters are handled using a `reactive()` block. And capital letters are handled using `tolower()` so that capital letters do not cause any issue while searching.
+
+```{r data-server}
+filtered_data <- reactive({
+  d <- website_data
+
+  if (input$data_sector != "All") {
+    d <- d %>% filter(Sector == input$data_sector)
+  }
+  if (input$data_country != "All") {
+    d <- d %>% filter(Country == input$data_country)
+  }
+
+  s <- tolower(trimws(input$data_search))
+  if (nchar(s) > 0) {
+    d <- d %>%
+      filter(grepl(s, tolower(Company), fixed = TRUE) |
+             grepl(s, tolower(Ticker),  fixed = TRUE))
+  }
+  d
+})
+
+output$data_info <- renderText({
+  paste("Total companies :", nrow(data),
+        "| Companies with market cap and P/E:", nrow(website_data))
+})
+
+output$filtered_info <- renderText({
+  paste("Companies after filtering:", nrow(filtered_data()),
+        "of", nrow(website_data))
+})
+
+output$data_table <- renderDataTable({
+  format_mcap_col(filtered_data())
+})
+
+output$download_data <- downloadHandler(
+  filename = function() { paste0("filtered_finviz_data_", Sys.Date(), ".csv") },
+  content  = function(file) { write.csv(filtered_data(), file, row.names = FALSE) }
+)
+```
+
+The table and the download button both use `filtered_data()`, so what you download is always exactly what you see on screen.
+
+We also used a helper to improve the readability of numbers.
+
+```{r helper}
+sci_fmt <- label_scientific()
+
+format_mcap_col <- function(df) {
+  if (nrow(df) > 0 && "Market.Cap" %in% names(df)) {
+    df$Market.Cap <- sci_fmt(df$Market.Cap)
+  }
+  df
+}
+```
+
+# Market Cap vs Volume
+
+This section contains a scatter plot of the companies as to its market cap against how many of its shares were traded. You can drag a box over some dots (this is called **brushing**) to see the correlation for just those companies. Double-clicking inside the box zooms in on it, and double-clicking again zooms back out.
+
+```{r mv-ui}
+tabPanel("Market Cap vs Volume",
+  helpText("Click and drag to select points (brush), then double-click inside the box to zoom in. Double-click again to zoom out."),
+  plotOutput("plot_mcap_volume", height = "650px",
+             dblclick = "plot_mcap_dblclick",
+             brush = brushOpts(id = "plot_mcap_brush", resetOnNew = TRUE)),
+  h4("Correlation between Market Cap and Volume (Brushed Data)"),
+  tableOutput("table_mcap_volume_cor"),
+  h4("Selected Companies in Brush Box"),
+  dataTableOutput("table_mcap_brushed")
+)
+```
+
+```{r mv-server}
+selected_mcap <- reactiveVal(website_data)
+ranges_mcap   <- reactiveValues(x = NULL, y = NULL)   # zoom limits
+
+# Keep only the companies inside the brushed box
+observeEvent(input$plot_mcap_brush, {
+  b <- input$plot_mcap_brush
+  if (is.null(b)) {
+    selected_mcap(website_data)
+  } else {
+    df <- website_data %>%
+      filter(Market.Cap >= b$xmin, Market.Cap <= b$xmax,
+             Volume     >= b$ymin, Volume     <= b$ymax)
+    selected_mcap(df)
+  }
+}, ignoreNULL = FALSE)
+
+# Double-click: zoom into the box, or zoom out if there is no box
+observeEvent(input$plot_mcap_dblclick, {
+  brush <- input$plot_mcap_brush
+  if (!is.null(brush)) {
+    ranges_mcap$x <- c(brush$xmin, brush$xmax)
+    ranges_mcap$y <- c(brush$ymin, brush$ymax)
+  } else {
+    ranges_mcap$x <- NULL
+    ranges_mcap$y <- NULL
+  }
+})
+
+output$plot_mcap_volume <- renderPlot({
+  ggplot(website_data, aes(x = Market.Cap, y = Volume)) +
+    geom_point(alpha = 0.5, color = "steelblue") +
+    scale_x_continuous(labels = sci_fmt) +
+    scale_y_continuous(labels = sci_fmt) +
+    coord_cartesian(xlim = ranges_mcap$x, ylim = ranges_mcap$y, expand = FALSE) +
+    theme_minimal() +
+    labs(title = "Market Cap vs Volume", x = "Market Cap", y = "Volume")
+})
+
+output$table_mcap_volume_cor <- renderTable({
+  df <- selected_mcap()
+  data.frame(
+    Measure   = "Correlation between Market Cap and Volume (Brushed Data)",
+    Companies = nrow(df),
+    Value     = if (nrow(df) > 1) cor(df$Market.Cap, df$Volume, use = "complete.obs") else NA
+  )
+}, digits = 4)
+```
+
+
+- **Brushing.** Every time you draw a box, `observeEvent()` keeps only the companies inside it and saves them in `selected_mcap`. The correlation table and the company table then update on their own. If you clear the box, it goes back to all companies (that is what `ignoreNULL = FALSE` is for).
+- **Zooming.** The zoom limits are stored in `ranges_mcap`. A double-click copies the edges of the box into it, and `coord_cartesian()` then zooms the plot to those limits. When the limits are `NULL`, the full plot is shown.
+
+Here is the full plot, and a zoomed-in view of the crowded corner:
+
+```{r mv-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+ggplot(website_data, aes(x = Market.Cap, y = Volume)) +
+  geom_point(alpha = 0.5, color = "steelblue") +
+  scale_x_continuous(labels = short_scale_fmt) +
+  scale_y_continuous(labels = short_scale_fmt) +
+  theme_minimal() +
+  labs(title = "Market Cap vs Volume", x = "Market Cap", y = "Volume")
+```
+
+```{r mv-plot-zoom, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+ggplot(website_data, aes(x = Market.Cap, y = Volume)) +
+  geom_point(alpha = 0.5, color = "steelblue") +
+  scale_x_continuous(labels = short_scale_fmt) +
+  scale_y_continuous(labels = short_scale_fmt) +
+  coord_cartesian(xlim = c(0, 5e10), ylim = c(0, 5e6), expand = FALSE) +
+  theme_minimal() +
+  labs(title = "Market Cap vs Volume (zoomed in)", x = "Market Cap", y = "Volume")
+```
+
+**What we found.** For all 3,242 companies, the correlation is **0.2660** which is a weak positive link, bigger companies do tend to trade a bit more, but not by much. Most companies sit in a tight bunch in the bottom-left corner (small companies, low volume), while big companies are spread all over. Size isn't the only thing that drives trading. Share price matters too and so do news and how interested investors are in a stock on that day.
+
+# Industry Volume
+
+This tab adds up the volume of every company in each industry and shows the ten most traded industries.
+
+```{r industry-server}
+top_industries <- reactive({
+  website_data %>%
+    group_by(Industry) %>%
+    summarize(Total_Volume = sum(Volume, na.rm = TRUE)) %>%
+    arrange(desc(Total_Volume)) %>%
+    head(10)
+})
+
+output$plot_industry_volume <- renderPlot({
+  ggplot(top_industries(), aes(x = reorder(Industry, Total_Volume), y = Total_Volume)) +
+    geom_col(fill = "steelblue") +
+    coord_flip() +
+    scale_y_continuous(labels = sci_fmt) +
+    theme_minimal() +
+    labs(title = "Industry vs Volume Traded", x = "Industry", y = "Total Volume")
+})
+
+output$table_industry_volume <- renderTable({
+  top_industries()
+}, digits = 0)
+```
+
+The code groups the companies by industry, adds up their volume, sorts from biggest to smallest and keeps the top ten. `reorder()` puts the biggest bar at the top, and `coord_flip()` turns the bars sideways.
+
+```{r industry-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+website_data %>%
+  group_by(Industry) %>%
+  summarize(Total_Volume = sum(Volume, na.rm = TRUE)) %>%
+  arrange(desc(Total_Volume)) %>%
+  head(10) %>%
+  ggplot(aes(x = reorder(Industry, Total_Volume), y = Total_Volume)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  scale_y_continuous(labels = label_comma()) +
+  theme_minimal() +
+  labs(title = "Industry vs Volume Traded", x = "Industry", y = "Total Volume")
+```
+
+| Industry | Total Volume |
+|:---------|-------------:|
+| Software - Application | 267,039,321 |
+| Engineering & Construction | 260,520,009 |
+| Banks - Regional | 241,477,696 |
+| Semiconductors | 225,912,064 |
+| Software - Infrastructure | 181,358,488 |
+| Communication Equipment | 163,091,784 |
+| Internet Content & Information | 116,743,971 |
+| Telecom Services | 103,481,720 |
+| Utilities - Regulated Electric | 101,902,032 |
+| Gold | 93,182,707 |
+
+**What we found.** Tech was the most traded area on the day. Software Application is at the top, and five of the ten industries are tech-related. Tech stocks are some of the easiest to buy and sell. Engineering & Construction is a close second. Banks Regional comes third.
+
+# Countries
+
+This tab ranks the top ten countries by market cap. We can switch between the **total** market cap of each country and the **average** market cap per company. We also added a **Sector filter** (`selectInput`) to see top countries within a specific sector, and a **Minimum Companies slider** (`sliderInput`) so that countries with only a few companies do not skew the average market cap ranking.
+
+```{r countries-ui}
+tabPanel("Countries",
+  fluidRow(
+    column(4,
+           radioButtons("country_measure", "Rank countries by:",
+                        choices = c("Total market cap" = "total",
+                                    "Average market cap per company" = "average"))
+    ),
+    column(4,
+           selectInput("country_sector", "Filter by Sector:",
+                       choices = c("All", sort(unique(as.character(na.omit(website_data$Sector))))),
+                       selected = "All")
+    ),
+    column(4,
+           sliderInput("country_min_comp", "Minimum Companies in Country:",
+                       min = 1, max = 30, value = 1, step = 1)
+    )
+  ),
+  plotOutput("plot_countries", height = "390px"),
+  tableOutput("table_countries")
+)
+```
+
+```{r countries-server}
+top_countries <- reactive({
+  d <- website_data
+
+  if (input$country_sector != "All") {
+    d <- d %>% filter(Sector == input$country_sector)
+  }
+
+  global_cap <- sum(d$Market.Cap, na.rm = TRUE)
+  d <- d %>% group_by(Country)
+
+  if (input$country_measure == "total") {
+    d <- d %>% summarize(Market_Cap = sum(Market.Cap, na.rm = TRUE),
+                         Companies  = n(),
+                         Pct_of_Global_Market_Cap =
+                           round(sum(Market.Cap, na.rm = TRUE) / global_cap * 100, 2))
+  } else {
+    d <- d %>% summarize(Market_Cap = mean(Market.Cap, na.rm = TRUE),
+                         Companies  = n(),
+                         Pct_of_Global_Market_Cap =
+                           round(sum(Market.Cap, na.rm = TRUE) / global_cap * 100, 2))
+  }
+
+  d %>%
+    filter(Companies >= input$country_min_comp) %>%
+    arrange(desc(Market_Cap)) %>%
+    head(10)
+})
+
+output$plot_countries <- renderPlot({
+  title_text <- ifelse(input$country_measure == "total",
+                       "Country vs Market Cap",
+                       "Country vs Average Market Cap per Company")
+
+  ggplot(top_countries(), aes(x = reorder(Country, Market_Cap), y = Market_Cap)) +
+    geom_col(fill = "steelblue") +
+    coord_flip() +
+    scale_y_continuous(labels = sci_fmt) +
+    theme_minimal() +
+    labs(title = title_text, x = "Country", y = "Market Cap")
+})
+```
+
+The difference between the two ranking options is one function: `sum()` for the total and `mean()` for the average. Both also count the companies with `n()`, work out each country's share of the market, and filter by `input$country_min_comp` before taking the top ten. When you change any option, the plot and table update together.
+
+## Total Market Cap
+
+```{r countries-total-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+website_data %>%
+  group_by(Country) %>%
+  summarize(Market_Cap = sum(Market.Cap, na.rm = TRUE)) %>%
+  arrange(desc(Market_Cap)) %>%
+  head(10) %>%
+  ggplot(aes(x = reorder(Country, Market_Cap), y = Market_Cap)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  scale_y_continuous(labels = short_scale_fmt) +
+  theme_minimal() +
+  labs(title = "Country vs Market Cap", x = "Country", y = "Market Cap")
+```
+
+| Country | Market Cap | Companies | % of Global Market Cap |
+|:--------|-----------:|----------:|-----------------------:|
+| USA | 79.54T | 2620 | 81.28 |
+| United Kingdom | 3.04T | 44 | 3.11 |
+| Canada | 2.75T | 100 | 2.81 |
+| Taiwan | 2.44T | 12 | 2.49 |
+| South Korea | 1.61T | 11 | 1.65 |
+| Netherlands | 959.19B | 10 | 0.98 |
+| Japan | 872.79B | 18 | 0.89 |
+| Ireland | 857.41B | 18 | 0.88 |
+| Switzerland | 776.36B | 14 | 0.79 |
+| China | 622.99B | 81 | 0.64 |
+
+**What we found.** The **USA is far ahead** with 79.54T, about 81% of everything in the dataset. The main reason is simple, it has by far the most companies (2,620 of 3,242), and it's home to the biggest companies in the world. No other country has more than about 3%. Keep in mind that Finviz only covers US stock exchanges, so a foreign company only shows up if it's listed in the US.
+
+## Average Market Cap
+
+```{r countries-avg-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+website_data %>%
+  group_by(Country) %>%
+  summarize(Market_Cap = mean(Market.Cap, na.rm = TRUE)) %>%
+  arrange(desc(Market_Cap)) %>%
+  head(10) %>%
+  ggplot(aes(x = reorder(Country, Market_Cap), y = Market_Cap)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  scale_y_continuous(labels = short_scale_fmt) +
+  theme_minimal() +
+  labs(title = "Country vs Average Market Cap per Company", x = "Country", y = "Market Cap")
+```
+
+| Country | Avg Market Cap | Companies | % of Global Market Cap |
+|:--------|---------------:|----------:|-----------------------:|
+| Taiwan | 203.02B | 12 | 2.49 |
+| South Korea | 146.52B | 11 | 1.65 |
+| Spain | 105.92B | 4 | 0.43 |
+| Netherlands | 95.92B | 10 | 0.98 |
+| United Kingdom | 69.20B | 44 | 3.11 |
+| Switzerland | 55.45B | 14 | 0.79 |
+| Germany | 55.41B | 6 | 0.34 |
+| Norway | 54.79B | 2 | 0.11 |
+| Japan | 48.49B | 18 | 0.89 |
+| Australia | 47.71B | 6 | 0.29 |
+
+**What we found.** When we look at the average company, **Taiwan and South Korea come out on top**. Most of their listed companies are in semiconductors, which is one of the most valuable industries there is. Taiwan's number is driven mostly by Taiwan Semiconductor. The **USA isn't even in the top 10**. That's because its market is so varied: next to the giants, there are thousands of small and medium companies in every industry, and they pull the average down. Also notice that countries like Norway (2 companies) and Spain (4 companies) make the top 10 only because of small sample sizes sliding the **Minimum Companies** filter up to 10 in the app removes those outliers and brings larger markets like Ireland, the USA, and Canada into the top 10.
+
+# Sectors
+
+This tab ranks the sectors in four different ways, chosen with radio buttons. We also added a **Country filter** (`selectInput`) to see how sectors compare within a single country, and a **checkbox** (`checkboxInput`) to color the bars green or red based on whether the sector's average % change was positive or negative.
+
+```{r sectors-ui}
+tabPanel("Sectors",
+  fluidRow(
+    column(5,
+           radioButtons("sector_measure", "Rank sectors by:",
+                        choices = c("Total Market Cap"            = "total",
+                                    "Average Market Cap"          = "average",
+                                    "Number of Companies"         = "count",
+                                    "Market Cap Contribution (%)" = "contribution"))
+    ),
+    column(4,
+           selectInput("sector_country", "Filter by Country:",
+                       choices = c("All", sort(unique(as.character(na.omit(website_data$Country))))),
+                       selected = "All")
+    ),
+    column(3,
+           br(),
+           checkboxInput("color_by_change", "Color by +ve / -ve % Change", FALSE)
+    )
+  ),
+  plotOutput("plot_sector_mcap", height = "450px"),
+  tableOutput("table_sector_mcap")
+)
+```
+
+```{r sectors-server}
+sector_stats <- reactive({
+  d <- website_data
+
+  if (input$sector_country != "All") {
+    d <- d %>% filter(Country == input$sector_country)
+  }
+
+  global_cap <- sum(d$Market.Cap, na.rm = TRUE)
+
+  d %>%
+    group_by(Sector) %>%
+    summarize(
+      Companies        = n(),
+      Avg_PE           = round(mean(P.E, na.rm = TRUE), 2),
+      Avg_Change       = round(mean(Change.in., na.rm = TRUE), 2),
+      Total_Market_Cap = sum(Market.Cap, na.rm = TRUE),
+      Avg_Market_Cap   = mean(Market.Cap, na.rm = TRUE),
+      Contribution     = round(sum(Market.Cap, na.rm = TRUE) / global_cap * 100, 2)
+    )
+})
+
+sector_ranked <- reactive({
+  col <- switch(input$sector_measure,
+                total        = "Total_Market_Cap",
+                average      = "Avg_Market_Cap",
+                count        = "Companies",
+                contribution = "Contribution")
+  d <- sector_stats()
+  d$Value <- d[[col]]
+  d %>% arrange(desc(Value))
+})
+
+top_sectors <- reactive({ sector_ranked() %>% head(10) })
+
+output$plot_sector_mcap <- renderPlot({
+  measure  <- input$sector_measure
+  y_labels <- if (measure %in% c("total", "average")) sci_fmt
+              else if (measure == "count") label_comma()
+              else label_number(accuracy = 0.1, suffix = "%")
+
+  axis_title <- switch(measure,
+                       total        = "Total Market Cap",
+                       average      = "Average Market Cap",
+                       count        = "Number of Companies",
+                       contribution = "Market Cap Contribution (%)")
+
+  p <- ggplot(top_sectors(), aes(x = reorder(Sector, Value), y = Value))
+
+  if (input$color_by_change) {
+    p <- p + geom_col(aes(fill = Avg_Change > 0)) +
+      scale_fill_manual(values = c(`TRUE` = "seagreen", `FALSE` = "tomato"),
+                        labels = c(`TRUE` = "Positive", `FALSE` = "Negative"),
+                        name = "Avg % Change")
+  } else {
+    p <- p + geom_col(fill = "orange")
+  }
+
+  p + coord_flip() +
+    scale_y_continuous(labels = y_labels) +
+    theme_minimal() +
+    labs(title = paste("Sector vs", axis_title), x = "Sector", y = axis_title)
+})
+```
+
+`switch()` turns the chosen button into a column name, and that column is copied into `Value`. This way, one plot can show any of the four measures. When the checkbox is ticked, `geom_col(aes(fill = Avg_Change > 0))` colors growing sectors green and falling sectors red. The plot shows the top ten sectors, and the table shows all 11.
+
+```{r sector-stats-for-plots, eval=TRUE, include=FALSE}
+global_cap <- sum(website_data$Market.Cap, na.rm = TRUE)
+
+sector_stats <- website_data %>%
+  group_by(Sector) %>%
+  summarize(
+    Companies        = n(),
+    Total_Market_Cap = sum(Market.Cap, na.rm = TRUE),
+    Avg_Market_Cap   = mean(Market.Cap, na.rm = TRUE),
+    Contribution     = sum(Market.Cap, na.rm = TRUE) / global_cap * 100
+  )
+
+sector_bar <- function(col, axis_title, labels) {
+  sector_stats %>%
+    mutate(Value = .data[[col]]) %>%
+    arrange(desc(Value)) %>%
+    head(10) %>%
+    ggplot(aes(x = reorder(Sector, Value), y = Value)) +
+    geom_col(fill = "orange") +
+    coord_flip() +
+    scale_y_continuous(labels = labels) +
+    theme_minimal() +
+    labs(title = paste("Sector vs", axis_title), x = "Sector", y = axis_title)
+}
+```
+
+## Total Market Cap
+
+This adds up the market cap of every company in the sector (`sum(Market.Cap)`).
+
+```{r sector-total-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+sector_bar("Total_Market_Cap", "Total Market Cap", short_scale_fmt)
+```
+
+| Sector | Companies | Avg P/E | Avg Change | Market Cap |
+|:-------|----------:|--------:|-----------:|-----------:|
+| Technology | 386 | 272.78 | -0.87 | 32.40T |
+| Financial | 1106 | 155.78 | -0.54 | 15.17T |
+| Communication Services | 115 | 46.81 | -1.19 | 11.88T |
+| Consumer Cyclical | 312 | 42.28 | -1.37 | 8.52T |
+| Healthcare | 232 | 55.54 | -0.55 | 7.78T |
+| Industrials | 391 | 180.09 | -0.60 | 7.03T |
+| Energy | 176 | 48.24 | 0.54 | 4.92T |
+| Consumer Defensive | 135 | 35.97 | -1.07 | 4.20T |
+| Basic Materials | 146 | 42.37 | 0.38 | 2.78T |
+| Utilities | 84 | 31.36 | -1.20 | 1.70T |
+
+**What we found.** Technology is the biggest sector by a long way, at 32.40T. That's more than twice as much as Financial (15.17T), which comes second, followed by Communication Services (11.88T).
+
+## Average Market Cap
+
+This is the average size of a company in the sector (`mean(Market.Cap)`).
+
+```{r sector-avg-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+sector_bar("Avg_Market_Cap", "Average Market Cap", short_scale_fmt)
+```
+
+**What we found.** Communication Services has the biggest average company at 103.27B, ahead of Technology at 83.93B. Both are pushed up by a few giants: Alphabet and Meta in Communication Services, and NVIDIA, Apple and Microsoft in Technology. Financial has the smallest average (13.71B) because it's made up of lots of smaller companies.
+
+## Number of Companies
+
+This simply counts the companies in each sector (`n()`).
+
+```{r sector-count-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+sector_bar("Companies", "Number of Companies", label_comma())
+```
+
+**What we found.** Financial has by far the most companies, 1,106, about a third of the whole dataset. Next come Industrials (391), Technology (386) and Consumer Cyclical (312). Utilities has the fewest (84). Put this next to the average ranking and you'll see that lots of companies doesn't mean big companies: Financial is first on count but last on average size.
+
+## Market Cap Contribution (%)
+
+This is each sector's share of the whole market: its total market cap divided by the total of all companies, times 100.
+
+```{r sector-contribution-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+sector_bar("Contribution", "Market Cap Contribution (%)", label_number(accuracy = 0.1, suffix = "%"))
+```
+
+**What we found.** Technology alone makes up about a third of the market (roughly 33%). Financial adds about 15% and Communication Services about 12%. Together, these three make up around 60% of the market, and the other eight sectors share what's left.
+
+# Sector Volatility
+
+This tab draws a boxplot of the daily % change for each sector. The box covers the middle half of the companies, and the line in the box is the median. A wider box means the stocks in that sector moved around more, so the sector is more volatile. Red dots are outliers. A checkbox lets you zoom in to -7.5% to +7.5%.
+
+```{r volatility-server}
+output$plot_volatility <- renderPlot({
+  p <- ggplot(website_data, aes(x = Sector, y = Change.in.)) +
+    geom_boxplot(fill = "lightblue", outlier.color = "red", outlier.alpha = 0.5) +
+    theme_minimal() +
+    labs(title = "Sector Volatility: Distribution of % Change",
+         x = "Sector", y = "Change (%)")
+
+  if (input$zoom_volatility) {
+    p <- p + coord_flip(ylim = c(-7.5, 7.5)) +
+      labs(title = "Sector Volatility: Distribution of % Change Zoomed")
+  } else {
+    p <- p + coord_flip()
+  }
+  p
+})
+```
+
+`coord_flip()` turns the boxes sideways so the sector names are easy to read. The zoom is done inside `coord_flip()` rather than by removing data. This matters: the boxes are still worked out from every company, so the medians don't change when you zoom.
+
+```{r volatility-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=6}
+ggplot(website_data, aes(x = Sector, y = Change.in.)) +
+  geom_boxplot(fill = "lightblue", outlier.color = "red", outlier.alpha = 0.5) +
+  coord_flip(ylim = c(-7.5, 7.5)) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") +
+  theme_minimal() +
+  labs(title = "Sector Volatility: Distribution of % Change (zoomed in)",
+       x = "Sector", y = "Change (%)")
+```
+
+**What we found.**
+
+- **Technology** has the widest box and the longest lines, so it's the **most volatile** sector.
+- **Utilities** and **Financial** have the narrowest boxes, so their stocks barely moved. That makes them better for people who want lower risk. Financial still has lots of red dots, but that's just because it has so many companies.
+- Where a box sits compared to 0 (the dashed line) tells us which way the sector went. **Energy** is the only sector that is mostly above zero, so it grew on the day. Basic Materials sits around zero.
+- Most other sectors, like Consumer Cyclical, Consumer Defensive and Communication Services, sit below zero, so they went down.
+
+# P/E vs Price
+
+This tab plots each company's P/E against its share price. It works just like the market cap tab: drag a box to get the correlation for those companies, double-click inside it to zoom in, and double-click again to zoom out.
+
+```{r pe-ui}
+tabPanel("P/E vs Price",
+  helpText("Click and drag to select points (brush), then double-click inside the box to zoom in. Double-click again to zoom out."),
+  plotOutput("plot_pe_price", height = "650px",
+             dblclick = "plot_pe_dblclick",
+             brush = brushOpts(id = "plot_pe_brush", resetOnNew = TRUE)),
+  h4("Correlation between P/E and Price (Brushed Data)"),
+  tableOutput("table_pe_price_cor"),
+  h4("Selected Companies in Brush Box"),
+  dataTableOutput("table_pe_brushed")
+)
+```
+
+```{r pe-server}
+selected_pe <- reactiveVal(website_data)
+ranges_pe   <- reactiveValues(x = NULL, y = NULL)   # zoom limits
+
+observeEvent(input$plot_pe_brush, {
+  b <- input$plot_pe_brush
+  if (is.null(b)) {
+    selected_pe(website_data)
+  } else {
+    df <- website_data %>%
+      filter(P.E   >= b$xmin, P.E   <= b$xmax,
+             Price >= b$ymin, Price <= b$ymax)
+    selected_pe(df)
+  }
+}, ignoreNULL = FALSE)
+
+observeEvent(input$plot_pe_dblclick, {
+  brush <- input$plot_pe_brush
+  if (!is.null(brush)) {
+    ranges_pe$x <- c(brush$xmin, brush$xmax)
+    ranges_pe$y <- c(brush$ymin, brush$ymax)
+  } else {
+    ranges_pe$x <- NULL
+    ranges_pe$y <- NULL
+  }
+})
+
+output$plot_pe_price <- renderPlot({
+  ggplot(website_data, aes(x = P.E, y = Price)) +
+    geom_point(alpha = 0.5, color = "steelblue") +
+    coord_cartesian(xlim = ranges_pe$x, ylim = ranges_pe$y, expand = FALSE) +
+    theme_minimal() +
+    labs(title = "P/E vs Price", x = "P/E", y = "Price")
+})
+
+output$table_pe_price_cor <- renderTable({
+  df <- selected_pe()
+  data.frame(
+    Measure   = "Correlation between P/E and Price (Brushed Data)",
+    Companies = nrow(df),
+    Value     = if (nrow(df) > 1) cor(df$P.E, df$Price, use = "complete.obs") else NA
+  )
+}, digits = 4)
+```
+
+The code is the same idea as in Section 3. Brushing picks the companies inside the box, double-clicking copies the box's edges into `ranges_pe`, and `coord_cartesian()` zooms the plot to them.
+
+Here is a zoomed-in view where most companies are (P/E from 0 to 20, price up to 1,000):
+
+```{r pe-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+ggplot(website_data, aes(x = P.E, y = Price)) +
+  geom_point(alpha = 0.5, color = "steelblue") +
+  coord_cartesian(xlim = c(0, 20), ylim = c(0, 1000)) +
+  theme_minimal() +
+  labs(title = "P/E vs Price (zoomed in)", x = "P/E", y = "Price")
+```
+
+**What we found.** For all 3,242 companies, the correlation is **-0.0011**, which is basically zero. In other words, P/E and price have **nothing to do with each other**. The plot shows this too: cheap and expensive P/Es are spread over the same range of prices. This makes sense, because the price of one share doesn't tell you whether a company is expensive. It depends on how many shares the company has. P/E is what actually compares the price with what the company earns, so a $5 stock can be pricey and a $500 stock can be cheap.
+
+# Data Analysis
+
+## Summary by Sector, Hot Sectors and Cheap Sectors
+
+```{r da-sector-ui}
+tagList(
+  h3("Summary by sector"),
+  helpText("We first bifurcate the dataset based on its 11 sectors and compute the company count, average P/E, average Market Cap, and average % Change for each sector..."),
+  dataTableOutput("table_sector_summary"),
+
+  h3("Hot sectors (highest average % change)"),
+  helpText("Sorting the sector summary in descending order of average % change gives the sectors with the strongest positive movement, which we call hot sectors."),
+  dataTableOutput("table_hot_sectors"),
+
+  h3("Cheap sectors (lowest average P/E)"),
+  helpText("Sorting the sector summary in ascending order of average P/E gives the cheap sectors..."),
+  dataTableOutput("table_cheap_sectors")
+)
+```
+
+```{r da-sector-server}
+sector_summary <- reactive({
+  website_data %>%
+    group_by(Sector) %>%
+    summarize(
+      Count         = n(),
+      Avg_PE        = round(mean(P.E, na.rm = TRUE), 2),
+      Avg_MarketCap = sci_fmt(mean(Market.Cap, na.rm = TRUE)),
+      Avg_PctChange = round(mean(Change.in., na.rm = TRUE), 2)
+    )
+})
+
+output$table_sector_summary <- renderDataTable({ sector_summary() })
+output$table_hot_sectors    <- renderDataTable({ sector_summary() %>% arrange(desc(Avg_PctChange)) })
+output$table_cheap_sectors  <- renderDataTable({ sector_summary() %>% arrange(Avg_PE) })
+```
+
+| Sector | Count | Avg P/E | Avg Market Cap | Avg % Change |
+|:-------|------:|--------:|---------------:|-------------:|
+| Basic Materials | 146 | 42.37 | 19.03B | 0.38 |
+| Communication Services | 115 | 46.81 | 103.27B | -1.19 |
+| Consumer Cyclical | 312 | 42.28 | 27.30B | -1.37 |
+| Consumer Defensive | 135 | 35.97 | 31.08B | -1.07 |
+| Energy | 176 | 48.24 | 27.96B | 0.54 |
+| Financial | 1106 | 155.78 | 13.71B | -0.54 |
+| Healthcare | 232 | 55.54 | 33.53B | -0.55 |
+| Industrials | 391 | 180.09 | 17.97B | -0.60 |
+| Real Estate | 159 | 95.28 | 9.47B | -0.72 |
+| Technology | 386 | 272.78 | 83.93B | -0.87 |
+| Utilities | 84 | 31.36 | 20.30B | -1.20 |
+
+```{r hot-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+website_data %>%
+  group_by(Sector) %>%
+  summarize(Avg_PctChange = mean(Change.in., na.rm = TRUE)) %>%
+  ggplot(aes(x = reorder(Sector, Avg_PctChange), y = Avg_PctChange,
+             fill = Avg_PctChange > 0)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_manual(values = c(`TRUE` = "seagreen", `FALSE` = "tomato"), guide = "none") +
+  theme_minimal() +
+  labs(title = "Hot sectors: average % change", x = "Sector", y = "Average % Change")
+```
+
+```{r cheap-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+website_data %>%
+  group_by(Sector) %>%
+  summarize(Avg_PE = mean(P.E, na.rm = TRUE)) %>%
+  ggplot(aes(x = reorder(Sector, -Avg_PE), y = Avg_PE)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  theme_minimal() +
+  labs(title = "Cheap sectors: average P/E (cheapest at the top)", x = "Sector", y = "Average P/E")
+```
+
+**What DATA ANALYSIS tells us**
+
+Only two sectors went up that day: **Energy** and **Basic Materials**. Every other sector went down, and Consumer Cyclical fell the most. The cheapest sectors were Utilities, Consumer Defensive, Consumer Cyclical & Basic Materials. Technology is very expensive. **Basic Materials** was cheap and had a +ve Pct Change. This might be because people haven't noticed it yet (otherwise it would be an arbitrage-ish opportunity and the market doesn't like that).
+
+## Volume and % Change
+
+The slider selects a quantile: only the top (1 - q) share of companies by volume is used in the analysis, so that we work on cleaner data and avoid noise.
+
+```{r da-corr-ui}
+tagList(
+  h3("Correlation between volume and % change"),
+  helpText("Volume is the number of stocks traded and % change is the overnight change or return..."),
+  sliderInput("vol_change_quantile", "Select Quantile Threshold for Volume:",
+              min = 0, max = 0.99, value = 0.91, step = 0.01),
+  textOutput("notable_summary_info"),
+  br(),
+  dataTableOutput("table_vol_change_cor")
+)
+```
+
+```{r da-corr-server}
+notable_activity <- reactive({
+  q <- input$vol_change_quantile
+  if (q == 0) {
+    website_data %>% arrange(desc(Volume))
+  } else {
+    volume_threshold <- quantile(website_data$Volume, q, na.rm = TRUE)
+    website_data %>% filter(Volume > volume_threshold) %>% arrange(desc(Volume))
+  }
+})
+
+output$table_vol_change_cor <- renderDataTable({
+  sub_df <- notable_activity()
+  data.frame(
+    Measure = c("Correlation between Volume and % Change (All Companies)",
+                paste("Correlation between Volume and % Change (Selected Volume Quantile =",
+                      input$vol_change_quantile, ")")),
+    Value = round(c(cor(website_data$Volume, website_data$Change.in., use = "complete.obs"),
+                    cor(sub_df$Volume, sub_df$Change.in., use = "complete.obs")), 4)
+  )
+})
+```
+
+**Results that the DATA tells us**
+
+When we take q = 0, i.e. all companies, the correlation is about 0.5. That is moderate, but we expected a strong one (around 0.7 to 0.8).
+The 0.5 is due to low-volume companies: their prices stay flat for days and then suddenly jump 20 to 30% or even double. This acts as noise (something unusual and not expected), and it corrupts the analysis.
+
+## Market Cap Concentration
+
+Top 10 companies by market cap.
+
+```{r da-concentration-ui}
+tagList(
+  h3("Market cap concentration (top 10 companies)"),
+  helpText("From this analysis, we conclude that the stock market is highly concentrated and a few giant companies drive most of the total market cap."),
+  dataTableOutput("table_concentration"),
+  dataTableOutput("table_top10")
+)
+```
+
+```{r da-concentration-server}
+output$table_concentration <- renderDataTable({
+  top10_cap <- website_data %>% arrange(desc(Market.Cap)) %>% head(10) %>%
+    pull(Market.Cap) %>% sum(na.rm = TRUE)
+  total_cap <- sum(website_data$Market.Cap, na.rm = TRUE)
+  data.frame(Measure = "Share of total market cap held by top 10 companies (%)",
+             Value   = round(top10_cap / total_cap * 100, 2))
+})
+
+output$table_top10 <- renderDataTable({
+  website_data %>% arrange(desc(Market.Cap)) %>% head(10) %>%
+    select(Ticker, Company, Sector, Market.Cap) %>% format_mcap_col()
+})
+```
+
+```{r top10-plot, eval=TRUE, echo=FALSE, fig.width=9, fig.height=4.5}
+website_data %>%
+  arrange(desc(Market.Cap)) %>%
+  head(10) %>%
+  ggplot(aes(x = reorder(Ticker, Market.Cap), y = Market.Cap, fill = Sector)) +
+  geom_col() +
+  coord_flip() +
+  scale_y_continuous(labels = short_scale_fmt) +
+  theme_minimal() +
+  labs(title = "Top 10 companies by market cap", x = "Ticker", y = "Market Cap")
+```
+
+| Ticker | Company | Sector | Market Cap |
+|:-------|:--------|:-------|-----------:|
+| NVDA | NVIDIA Corp | Technology | 5.39T |
+| AAPL | Apple Inc | Technology | 4.60T |
+| GOOG | Alphabet Inc | Communication Services | 4.03T |
+| GOOGL | Alphabet Inc | Communication Services | 4.03T |
+| MSFT | Microsoft Corp | Technology | 3.65T |
+| AMZN | Amazon.com Inc | Consumer Cyclical | 2.72T |
+| TSM | Taiwan Semiconductor Manufacturing ADR | Technology | 2.25T |
+| AVGO | Broadcom Inc | Technology | 1.73T |
+| META | Meta Platforms Inc | Communication Services | 1.67T |
+| TSLA | Tesla Inc | Consumer Cyclical | 1.46T |
+
+**What we found.**
+
+The ten biggest companies hold **32.22%** of the whole market. That's about 0.3% of the companies owning almost a third of the market.
